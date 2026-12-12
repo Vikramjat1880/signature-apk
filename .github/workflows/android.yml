@@ -86,8 +86,8 @@ jobs:
               applicationId "com.signature.paymentdesk"
               minSdk 24
               targetSdk 34
-              versionCode 4
-              versionName "4.0"
+              versionCode 5
+              versionName "5.0"
             }
             buildTypes {
               release {
@@ -128,6 +128,162 @@ jobs:
           </manifest>
           EOF
 
+          cat << 'EOF' > android-project/app/src/main/java/com/signature/paymentdesk/SmsQueueHelper.kt
+          package com.signature.paymentdesk
+
+          import android.content.Context
+          import android.net.Uri
+          import okhttp3.MediaType.Companion.toMediaType
+          import okhttp3.OkHttpClient
+          import okhttp3.Request
+          import okhttp3.RequestBody.Companion.toRequestBody
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.security.MessageDigest
+
+          object SmsQueueHelper {
+            private const val WORKER_URL = "https://signature-api.vikramjat1880.workers.dev/rest/v1/bank_passbook"
+            private const val ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImtjdXd1d3lmbmFqanhjdHpxa3BmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTcwNjcyNTAsImV4cCI6MjExMjY0MzI1MH0.nc8wfNbnk61mu6aJiuqM0pzwr7fUrZocRJxdAWYF8MI"
+            private const val PREFS_NAME = "signature_desk"
+            private const val QUEUE_KEY = "pending_queue_json"
+            private val client = OkHttpClient()
+
+            fun getBranchCode(context: Context): String {
+              val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+              return prefs.getString("branch_code", "SABJU88")?.ifBlank { "SABJU88" } ?: "SABJU88"
+            }
+
+            fun parsePayload(rawText: String, sourceTag: String, branchCode: String): JSONObject? {
+              val amountMatch = Regex("""(?:Rs\.?|INR|₹)\s*([0-9,]+(?:\.[0-9]{1,2})?)""", RegexOption.IGNORE_CASE).find(rawText)
+              val amount = amountMatch?.groupValues?.get(1)?.replace(",", "")?.toDoubleOrNull() ?: return null
+              val utr = Regex("""\b\d{12}\b""").find(rawText)?.value
+              val last4 = Regex("""(?:a/c|acct|account|card|xx)\s*\*?(\d{4})\b""", RegexOption.IGNORE_CASE).find(rawText)?.groupValues?.get(1)
+              val isDebit = Regex("""\b(debited|debit|withdrawn|spent|paid|dr)\b""", RegexOption.IGNORE_CASE).containsMatchIn(rawText)
+              val txType = if (isDebit) "DEBIT" else "CREDIT"
+              val dedupHash = sha256("$branchCode|$txType|$amount|${utr ?: ""}|${last4 ?: ""}|${rawText.take(40)}")
+
+              return JSONObject().apply {
+                put("dedup_hash", dedupHash)
+                put("branch_code", branchCode)
+                put("utr", utr ?: JSONObject.NULL)
+                put("amount", amount)
+                put("tx_type", txType)
+                put("account_last4", last4 ?: JSONObject.NULL)
+                put("raw_text", rawText)
+                put("sources_detected", JSONArray().put(sourceTag))
+                put("match_status", "UNMATCHED")
+              }
+            }
+
+            @Synchronized
+            fun enqueueRawSms(context: Context, rawText: String, sourceTag: String = "SMS"): Boolean {
+              val branchCode = getBranchCode(context)
+              val item = parsePayload(rawText, sourceTag, branchCode) ?: return false
+              val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+              val arr = try {
+                JSONArray(prefs.getString(QUEUE_KEY, "[]") ?: "[]")
+              } catch (_: Exception) {
+                JSONArray()
+              }
+              val newHash = item.optString("dedup_hash")
+              for (i in 0 until arr.length()) {
+                val existing = arr.optJSONObject(i)
+                if (existing?.optString("dedup_hash") == newHash) {
+                  return false
+                }
+              }
+              arr.put(item)
+              prefs.edit().putString(QUEUE_KEY, arr.toString()).apply()
+              return true
+            }
+
+            @Synchronized
+            fun getQueueCount(context: Context): Int {
+              val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+              return try {
+                JSONArray(prefs.getString(QUEUE_KEY, "[]") ?: "[]").length()
+              } catch (_: Exception) {
+                0
+              }
+            }
+
+            fun scanRecentInboxToQueue(context: Context, maxSms: Int = 30): Int {
+              var added = 0
+              try {
+                val cursor = context.contentResolver.query(
+                  Uri.parse("content://sms/inbox"),
+                  arrayOf("body"),
+                  null,
+                  null,
+                  "date DESC"
+                )
+                cursor?.use {
+                  var count = 0
+                  val bodyIdx = it.getColumnIndex("body")
+                  while (it.moveToNext() && count < maxSms) {
+                    count++
+                    val body = if (bodyIdx >= 0) it.getString(bodyIdx) ?: "" else ""
+                    if (body.isNotBlank() && enqueueRawSms(context, body, "SMS_SCAN")) {
+                      added++
+                    }
+                  }
+                }
+              } catch (_: Exception) {
+              }
+              return added
+            }
+
+            @Synchronized
+            fun flushQueueNow(context: Context): Pair<Int, Int> {
+              val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+              val arr = try {
+                JSONArray(prefs.getString(QUEUE_KEY, "[]") ?: "[]")
+              } catch (_: Exception) {
+                JSONArray()
+              }
+              if (arr.length() == 0) return Pair(0, 0)
+
+              val remaining = JSONArray()
+              var sentCount = 0
+
+              for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val body = obj.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+                val req = Request.Builder()
+                  .url(WORKER_URL)
+                  .addHeader("apikey", ANON_KEY)
+                  .addHeader("Authorization", "Bearer $ANON_KEY")
+                  .addHeader("Prefer", "resolution=merge-duplicates")
+                  .post(body)
+                  .build()
+
+                var ok = false
+                try {
+                  client.newCall(req).execute().use { resp ->
+                    ok = resp.isSuccessful
+                  }
+                } catch (_: Exception) {
+                  ok = false
+                }
+
+                if (ok) {
+                  sentCount++
+                } else {
+                  remaining.put(obj)
+                }
+              }
+
+              prefs.edit().putString(QUEUE_KEY, remaining.toString()).apply()
+              return Pair(sentCount, remaining.length())
+            }
+
+            private fun sha256(input: String): String {
+              val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray())
+              return bytes.joinToString("") { "%02x".format(it) }
+            }
+          }
+          EOF
+
           cat << 'EOF' > android-project/app/src/main/java/com/signature/paymentdesk/MainActivity.kt
           package com.signature.paymentdesk
 
@@ -153,6 +309,7 @@ jobs:
             private val baseUrl = "https://signature-api.vikramjat1880.workers.dev/rest/v1"
             private val anonKey = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImtjdXd1d3lmbmFqanhjdHpxa3BmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTcwNjcyNTAsImV4cCI6MjExMjY0MzI1MH0.nc8wfNbnk61mu6aJiuqM0pzwr7fUrZocRJxdAWYF8MI"
             private val client = OkHttpClient()
+            private lateinit var queueInfoView: TextView
 
             override fun onCreate(savedInstanceState: Bundle?) {
               super.onCreate(savedInstanceState)
@@ -166,7 +323,7 @@ jobs:
               val root = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setBackgroundColor(Color.parseColor("#F8FAFC"))
-                setPadding(56, 100, 56, 56)
+                setPadding(56, 90, 56, 56)
               }
 
               val title = TextView(this).apply {
@@ -177,32 +334,32 @@ jobs:
               }
 
               val subtitle = TextView(this).apply {
-                text = "4-Digit Pairing Code (Default Branch: SABJU88)"
+                text = "Local Queue + Batch Sync (Branch: SABJU88)"
                 textSize = 14f
                 setTextColor(Color.parseColor("#475569"))
-                setPadding(0, 8, 0, 36)
+                setPadding(0, 8, 0, 28)
               }
 
               val codeInput = EditText(this).apply {
-                hint = "4-Digit Code (e.g. 4829)"
+                hint = "4-Digit Code (e.g. 3006)"
                 inputType = InputType.TYPE_CLASS_NUMBER
                 filters = arrayOf(InputFilter.LengthFilter(4))
                 textSize = 22f
                 gravity = Gravity.CENTER
                 setText(savedCode)
                 setBackgroundColor(Color.WHITE)
-                setPadding(32, 28, 32, 28)
+                setPadding(32, 24, 32, 24)
               }
 
               val statusView = TextView(this).apply {
                 textSize = 14f
-                setPadding(0, 28, 0, 28)
+                setPadding(0, 24, 0, 20)
                 if (savedBranch.isNotEmpty()) {
                   text = "PAIRED & ACTIVE\nBranch: $savedBranch | Device: $savedDevice | Code: $savedCode"
                   setTextColor(Color.parseColor("#059669"))
                 } else {
-                  text = "Status: Not Paired Yet (Will default to SABJU88 on SMS)"
-                  setTextColor(Color.parseColor("#DC2626"))
+                  text = "Status: Default Branch SABJU88 Ready"
+                  setTextColor(Color.parseColor("#059669"))
                 }
               }
 
@@ -210,7 +367,21 @@ jobs:
                 text = "Verify & Pair Device"
                 setBackgroundColor(Color.parseColor("#0F172A"))
                 setTextColor(Color.WHITE)
-                setPadding(32, 28, 32, 28)
+                setPadding(32, 24, 32, 24)
+              }
+
+              queueInfoView = TextView(this).apply {
+                textSize = 14f
+                setTextColor(Color.parseColor("#334155"))
+                setPadding(0, 28, 0, 16)
+                text = "Pending Queue: ${SmsQueueHelper.getQueueCount(this@MainActivity)}"
+              }
+
+              val scanFlushBtn = Button(this).apply {
+                text = "Scan Inbox & Flush Queue"
+                setBackgroundColor(Color.parseColor("#059669"))
+                setTextColor(Color.WHITE)
+                setPadding(32, 24, 32, 24)
               }
 
               verifyBtn.setOnClickListener {
@@ -225,12 +396,38 @@ jobs:
                 verifyPairingCode(code, prefs, statusView)
               }
 
+              scanFlushBtn.setOnClickListener {
+                queueInfoView.text = "Scanning SMS & flushing queue..."
+                Thread {
+                  val scanned = SmsQueueHelper.scanRecentInboxToQueue(this@MainActivity, 30)
+                  val (sent, left) = SmsQueueHelper.flushQueueNow(this@MainActivity)
+                  runOnUiThread {
+                    queueInfoView.text = "Scanned: +$scanned | Sent Batch: $sent | Pending: $left"
+                  }
+                }.start()
+              }
+
               root.addView(title)
               root.addView(subtitle)
               root.addView(codeInput)
               root.addView(verifyBtn)
               root.addView(statusView)
+              root.addView(queueInfoView)
+              root.addView(scanFlushBtn)
               setContentView(root)
+            }
+
+            override fun onResume() {
+              super.onResume()
+              queueInfoView.text = "Pending Queue: ${SmsQueueHelper.getQueueCount(this)}"
+              Thread {
+                val (sent, left) = SmsQueueHelper.flushQueueNow(this)
+                if (sent > 0 || left == 0) {
+                  runOnUiThread {
+                    queueInfoView.text = "Auto-Flushed: $sent | Pending Queue: $left"
+                  }
+                }
+              }.start()
             }
 
             private fun verifyPairingCode(code: String, prefs: android.content.SharedPreferences, statusView: TextView) {
@@ -310,18 +507,8 @@ jobs:
           import android.content.Context
           import android.content.Intent
           import android.provider.Telephony
-          import okhttp3.*
-          import okhttp3.MediaType.Companion.toMediaType
-          import okhttp3.RequestBody.Companion.toRequestBody
-          import org.json.JSONArray
-          import org.json.JSONObject
-          import java.security.MessageDigest
 
           class BankSmsReceiver : BroadcastReceiver() {
-            private val workerUrl = "https://signature-api.vikramjat1880.workers.dev/rest/v1/bank_passbook"
-            private val anonKey = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImtjdXd1d3lmbmFqanhjdHpxa3BmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTcwNjcyNTAsImV4cCI6MjExMjY0MzI1MH0.nc8wfNbnk61mu6aJiuqM0pzwr7fUrZocRJxdAWYF8MI"
-            private val client = OkHttpClient()
-
             override fun onReceive(context: Context, intent: Intent) {
               if (Telephony.Sms.Intents.SMS_RECEIVED_ACTION != intent.action) return
               val messages = Telephony.Sms.Intents.getMessagesFromIntent(intent) ?: return
@@ -329,57 +516,14 @@ jobs:
               if (fullBody.isBlank()) return
 
               val pendingResult = goAsync()
-              val prefs = context.getSharedPreferences("signature_desk", Context.MODE_PRIVATE)
-              val branchCode = prefs.getString("branch_code", "SABJU88")?.ifBlank { "SABJU88" } ?: "SABJU88"
-
               Thread {
                 try {
-                  sendTransactionToCloudSync(fullBody, "SMS", branchCode)
+                  SmsQueueHelper.enqueueRawSms(context, fullBody, "SMS")
+                  SmsQueueHelper.flushQueueNow(context)
                 } finally {
                   pendingResult.finish()
                 }
               }.start()
-            }
-
-            private fun sendTransactionToCloudSync(rawText: String, sourceTag: String, branchCode: String) {
-              val amountMatch = Regex("""(?:Rs\.?|INR|₹)\s*([0-9,]+(?:\.[0-9]{1,2})?)""", RegexOption.IGNORE_CASE).find(rawText)
-              val amount = amountMatch?.groupValues?.get(1)?.replace(",", "")?.toDoubleOrNull() ?: return
-              val utr = Regex("""\b\d{12}\b""").find(rawText)?.value
-              val last4 = Regex("""(?:a/c|acct|account|card|xx)\s*\*?(\d{4})\b""", RegexOption.IGNORE_CASE).find(rawText)?.groupValues?.get(1)
-              val isDebit = Regex("""\b(debited|debit|withdrawn|spent|paid|dr)\b""", RegexOption.IGNORE_CASE).containsMatchIn(rawText)
-              val txType = if (isDebit) "DEBIT" else "CREDIT"
-              val dedupHash = sha256("$branchCode|$txType|$amount|${utr ?: ""}|${last4 ?: ""}|${rawText.take(40)}")
-
-              val payload = JSONObject().apply {
-                put("dedup_hash", dedupHash)
-                put("branch_code", branchCode)
-                put("utr", utr ?: JSONObject.NULL)
-                put("amount", amount)
-                put("tx_type", txType)
-                put("account_last4", last4 ?: JSONObject.NULL)
-                put("raw_text", rawText)
-                put("sources_detected", JSONArray().put(sourceTag))
-                put("match_status", "UNMATCHED")
-              }
-
-              val body = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
-              val req = Request.Builder()
-                .url(workerUrl)
-                .addHeader("apikey", anonKey)
-                .addHeader("Authorization", "Bearer $anonKey")
-                .addHeader("Prefer", "resolution=merge-duplicates")
-                .post(body)
-                .build()
-
-              try {
-                client.newCall(req).execute().use { }
-              } catch (_: Exception) {
-              }
-            }
-
-            private fun sha256(input: String): String {
-              val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray())
-              return bytes.joinToString("") { "%02x".format(it) }
             }
           }
           EOF
