@@ -86,8 +86,8 @@ jobs:
               applicationId "com.signature.paymentdesk"
               minSdk 24
               targetSdk 34
-              versionCode 7
-              versionName "7.0"
+              versionCode 8
+              versionName "8.0"
             }
             buildTypes {
               release {
@@ -142,7 +142,7 @@ jobs:
           import java.security.MessageDigest
 
           object SmsQueueHelper {
-            private const val WORKER_URL = "https://signature-api.vikramjat1880.workers.dev/rest/v1/bank_passbook"
+            private const val WORKER_URL = "https://signature-api.vikramjat1880.workers.dev/rest/v1/bank_passbook?on_conflict=dedup_hash"
             private const val ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImtjdXd1d3lmbmFqanhjdHpxa3BmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTcwNjcyNTAsImV4cCI6MjExMjY0MzI1MH0.nc8wfNbnk61mu6aJiuqM0pzwr7fUrZocRJxdAWYF8MI"
             private const val PREFS_NAME = "signature_desk"
             private const val QUEUE_KEY = "pending_queue_json"
@@ -281,9 +281,11 @@ jobs:
                 try {
                   client.newCall(req).execute().use { resp ->
                     val respText = resp.body?.string()?.take(180) ?: ""
-                    ok = resp.isSuccessful
+                    ok = resp.isSuccessful || resp.code == 409
                     if (!ok) {
                       lastErr = "HTTP ${resp.code}: $respText"
+                    } else if (resp.code == 409) {
+                      lastErr = "Already in Cloud (UTR=${obj.optString("utr")}, Amt=${obj.optString("amount")})"
                     } else {
                       lastErr = "HTTP ${resp.code} OK (UTR=${obj.optString("utr")}, Amt=${obj.optString("amount")})"
                     }
