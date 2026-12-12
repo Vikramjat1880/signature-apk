@@ -20,7 +20,9 @@ jobs:
 
       - name: Setup Android SDK & Build APK
         run: |
+          set -e
           mkdir -p android-project/app/src/main/java/com/signature/paymentdesk
+
           cat << 'EOF' > android-project/settings.gradle
           rootProject.name = "SignaturePaymentDesk"
           include ':app'
