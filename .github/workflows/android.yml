@@ -86,8 +86,8 @@ jobs:
               applicationId "com.signature.paymentdesk"
               minSdk 24
               targetSdk 34
-              versionCode 1
-              versionName "1.0"
+              versionCode 3
+              versionName "3.0"
             }
             buildTypes {
               release {
@@ -132,21 +132,173 @@ jobs:
           package com.signature.paymentdesk
 
           import android.Manifest
+          import android.content.Context
+          import android.graphics.Color
+          import android.graphics.Typeface
           import android.os.Bundle
-          import android.widget.TextView
+          import android.text.InputFilter
+          import android.text.InputType
+          import android.view.Gravity
+          import android.widget.*
           import androidx.appcompat.app.AppCompatActivity
           import androidx.core.app.ActivityCompat
+          import okhttp3.*
+          import okhttp3.MediaType.Companion.toMediaType
+          import okhttp3.RequestBody.Companion.toRequestBody
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.IOException
 
           class MainActivity : AppCompatActivity() {
+            private val baseUrl = "https://signature-api.vikramjat1880.workers.dev/rest/v1"
+            private val anonKey = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImtjdXd1d3lmbmFqanhjdHpxa3BmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTcwNjcyNTAsImV4cCI6MjExMjY0MzI1MH0.nc8wfNbnk61mu6aJiuqM0pzwr7fUrZocRJxdAWYF8MI"
+            private val client = OkHttpClient()
+
             override fun onCreate(savedInstanceState: Bundle?) {
               super.onCreate(savedInstanceState)
               ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_SMS), 101)
-              val tv = TextView(this).apply {
-                text = "Signature Payment Desk Listener Active\nConnected to Cloudflare Worker"
-                textSize = 18f
-                setPadding(40, 120, 40, 40)
+
+              val prefs = getSharedPreferences("signature_desk", Context.MODE_PRIVATE)
+              val savedCode = prefs.getString("pairing_code", "") ?: ""
+              val savedBranch = prefs.getString("branch_code", "") ?: ""
+              val savedDevice = prefs.getString("device_name", "") ?: ""
+
+              val root = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundColor(Color.parseColor("#F8FAFC"))
+                setPadding(56, 100, 56, 56)
               }
-              setContentView(tv)
+
+              val title = TextView(this).apply {
+                text = "Signature Payment Desk"
+                textSize = 22f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#0F172A"))
+              }
+
+              val subtitle = TextView(this).apply {
+                text = "4-Digit Pairing Code (Default Branch: SABJU88)"
+                textSize = 14f
+                setTextColor(Color.parseColor("#475569"))
+                setPadding(0, 8, 0, 36)
+              }
+
+              val codeInput = EditText(this).apply {
+                hint = "4-Digit Code (e.g. 4829)"
+                inputType = InputType.TYPE_CLASS_NUMBER
+                filters = arrayOf(InputFilter.LengthFilter(4))
+                textSize = 22f
+                gravity = Gravity.CENTER
+                setText(savedCode)
+                setBackgroundColor(Color.WHITE)
+                setPadding(32, 28, 32, 28)
+              }
+
+              val statusView = TextView(this).apply {
+                textSize = 14f
+                setPadding(0, 28, 0, 28)
+                if (savedBranch.isNotEmpty()) {
+                  text = "PAIRED & ACTIVE\nBranch: $savedBranch | Device: $savedDevice | Code: $savedCode"
+                  setTextColor(Color.parseColor("#059669"))
+                } else {
+                  text = "Status: Not Paired Yet (Will default to SABJU88 on SMS)"
+                  setTextColor(Color.parseColor("#DC2626"))
+                }
+              }
+
+              val verifyBtn = Button(this).apply {
+                text = "Verify & Pair Device"
+                setBackgroundColor(Color.parseColor("#0F172A"))
+                setTextColor(Color.WHITE)
+                setPadding(32, 28, 32, 28)
+              }
+
+              verifyBtn.setOnClickListener {
+                val code = codeInput.text.toString().trim()
+                if (code.length != 4) {
+                  statusView.text = "Please enter valid 4-digit code"
+                  statusView.setTextColor(Color.parseColor("#DC2626"))
+                  return@setOnClickListener
+                }
+                statusView.text = "Verifying code $code..."
+                statusView.setTextColor(Color.parseColor("#2563EB"))
+                verifyPairingCode(code, prefs, statusView)
+              }
+
+              root.addView(title)
+              root.addView(subtitle)
+              root.addView(codeInput)
+              root.addView(verifyBtn)
+              root.addView(statusView)
+              setContentView(root)
+            }
+
+            private fun verifyPairingCode(code: String, prefs: android.content.SharedPreferences, statusView: TextView) {
+              val req = Request.Builder()
+                .url("$baseUrl/devices?pairing_code=eq.$code&select=*")
+                .addHeader("apikey", anonKey)
+                .addHeader("Authorization", "Bearer $anonKey")
+                .get()
+                .build()
+
+              client.newCall(req).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                  runOnUiThread {
+                    statusView.text = "Network Error: ${e.message}"
+                    statusView.setTextColor(Color.parseColor("#DC2626"))
+                  }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                  val bodyStr = response.body?.string() ?: "[]"
+                  response.close()
+                  try {
+                    val arr = JSONArray(bodyStr)
+                    if (arr.length() == 0) {
+                      runOnUiThread {
+                        statusView.text = "Invalid Code! Generate code in Dashboard first."
+                        statusView.setTextColor(Color.parseColor("#DC2626"))
+                      }
+                      return
+                    }
+                    val dev = arr.getJSONObject(0)
+                    val branchCode = dev.optString("branch_code", "SABJU88").ifBlank { "SABJU88" }
+                    val deviceName = dev.optString("device_name", "Android Listener")
+                    val mode = dev.optString("mode", "BRANCH")
+
+                    val patchJson = JSONObject().apply {
+                      put("status", "ONLINE")
+                      put("paired", true)
+                    }
+                    val patchReq = Request.Builder()
+                      .url("$baseUrl/devices?pairing_code=eq.$code")
+                      .addHeader("apikey", anonKey)
+                      .addHeader("Authorization", "Bearer $anonKey")
+                      .addHeader("Content-Type", "application/json")
+                      .patch(patchJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                      .build()
+                    client.newCall(patchReq).execute().close()
+
+                    prefs.edit()
+                      .putString("pairing_code", code)
+                      .putString("branch_code", branchCode)
+                      .putString("device_name", deviceName)
+                      .putString("device_mode", mode)
+                      .apply()
+
+                    runOnUiThread {
+                      statusView.text = "PAIRED & ACTIVE\nBranch: $branchCode | Device: $deviceName | Mode: $mode"
+                      statusView.setTextColor(Color.parseColor("#059669"))
+                    }
+                  } catch (ex: Exception) {
+                    runOnUiThread {
+                      statusView.text = "Paired locally (Code: $code, Branch: SABJU88)"
+                      statusView.setTextColor(Color.parseColor("#059669"))
+                      prefs.edit().putString("pairing_code", code).putString("branch_code", "SABJU88").apply()
+                    }
+                  }
+                }
+              })
             }
           }
           EOF
@@ -176,20 +328,23 @@ jobs:
               val messages = Telephony.Sms.Intents.getMessagesFromIntent(intent) ?: return
               val fullBody = messages.joinToString(" ") { it.messageBody ?: "" }
               if (fullBody.isBlank()) return
-              sendTransactionToCloud(fullBody, "SMS")
+              val prefs = context.getSharedPreferences("signature_desk", Context.MODE_PRIVATE)
+              val branchCode = prefs.getString("branch_code", "SABJU88")?.ifBlank { "SABJU88" } ?: "SABJU88"
+              sendTransactionToCloud(fullBody, "SMS", branchCode)
             }
 
-            private fun sendTransactionToCloud(rawText: String, sourceTag: String) {
+            private fun sendTransactionToCloud(rawText: String, sourceTag: String, branchCode: String) {
               val amountMatch = Regex("""(?:Rs\.?|INR|₹)\s*([0-9,]+(?:\.[0-9]{1,2})?)""", RegexOption.IGNORE_CASE).find(rawText)
               val amount = amountMatch?.groupValues?.get(1)?.replace(",", "")?.toDoubleOrNull() ?: return
               val utr = Regex("""\b\d{12}\b""").find(rawText)?.value
               val last4 = Regex("""(?:a/c|acct|account|card|xx)\s*\*?(\d{4})\b""", RegexOption.IGNORE_CASE).find(rawText)?.groupValues?.get(1)
               val isDebit = Regex("""\b(debited|debit|withdrawn|spent|paid|dr)\b""", RegexOption.IGNORE_CASE).containsMatchIn(rawText)
               val txType = if (isDebit) "DEBIT" else "CREDIT"
-              val dedupHash = sha256("$txType|$amount|${utr ?: ""}|${last4 ?: ""}|${rawText.take(40)}")
+              val dedupHash = sha256("$branchCode|$txType|$amount|${utr ?: ""}|${last4 ?: ""}|${rawText.take(40)}")
 
               val payload = JSONObject().apply {
                 put("dedup_hash", dedupHash)
+                put("branch_code", branchCode)
                 put("utr", utr ?: JSONObject.NULL)
                 put("amount", amount)
                 put("tx_type", txType)
