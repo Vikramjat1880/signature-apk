@@ -173,7 +173,7 @@ jobs:
               val last4 = Regex("""(?:a/c|acct|account|card|xx)\s*\*?(\d{4})\b""", RegexOption.IGNORE_CASE).find(rawText)?.groupValues?.get(1)
               val isDebit = Regex("""\b(debited|debit|withdrawn|spent|paid|dr)\b""", RegexOption.IGNORE_CASE).containsMatchIn(rawText)
               val txType = if (isDebit) "DEBIT" else "CREDIT"
-              val dedupHash = sha256("$txType|$amount\vert{}${utr ?: ""}|${last4 ?: ""}\vert{}${rawText.take(40)}")
+              val dedupHash = sha256("$txType|$amount|${utr ?: ""}|${last4 ?: ""}|${rawText.take(40)}")
 
               val payload = JSONObject().apply {
                 put("dedup_hash", dedupHash)
@@ -210,9 +210,9 @@ jobs:
 
           cd android-project
           if [ -x "./gradlew" ]; then
-            ./gradlew assembleDebug --stacktrace
+            ./gradlew assembleDebug
           else
-            gradle assembleDebug --stacktrace
+            gradle assembleDebug
           fi
           ls -la app/build/outputs/apk/debug/
 
@@ -220,4 +220,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: signature-payment-desk-apk
-          path: android-project/app/build/outputs/apk/debug/app-debug
+          path: android-project/app/build/outputs/apk/debug/app-debug.apk
