@@ -1,0 +1,190 @@
+name: Build Signature APK
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Android SDK & Build APK
+        run: |
+          mkdir -p android-project/app/src/main/java/com/signature/paymentdesk
+          cat << 'EOF' > android-project/settings.gradle
+          rootProject.name = "SignaturePaymentDesk"
+          include ':app'
+          EOF
+
+          cat << 'EOF' > android-project/build.gradle
+          plugins {
+            id 'com.android.application' version '8.2.2' apply false
+            id 'org.jetbrains.kotlin.android' version '1.9.22' apply false
+          }
+          EOF
+
+          cat << 'EOF' > android-project/app/build.gradle
+          plugins {
+            id 'com.android.application'
+            id 'org.jetbrains.kotlin.android'
+          }
+          android {
+            namespace 'com.signature.paymentdesk'
+            compileSdk 34
+            defaultConfig {
+              applicationId "com.signature.paymentdesk"
+              minSdk 24
+              targetSdk 34
+              versionCode 1
+              versionName "1.0"
+            }
+            buildTypes {
+              release { isMinifyEnabled false }
+            }
+            compileOptions {
+              sourceCompatibility JavaVersion.VERSION_17
+              targetCompatibility JavaVersion.VERSION_17
+            }
+            kotlinOptions { jvmTarget = '17' }
+          }
+          dependencies {
+            implementation 'androidx.core:core-ktx:1.12.0'
+            implementation 'androidx.appcompat:appcompat:1.6.1'
+            implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+          }
+          EOF
+
+          cat << 'EOF' > android-project/app/src/main/AndroidManifest.xml
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET" />
+            <uses-permission android:name="android.permission.RECEIVE_SMS" />
+            <uses-permission android:name="android.permission.READ_SMS" />
+            <application android:label="Signature Desk" android:theme="@style/Theme.AppCompat.Light.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN" />
+                  <category android:name="android.intent.category.LAUNCHER" />
+                </intent-filter>
+              </activity>
+              <receiver android:name=".BankSmsReceiver" android:exported="true" android:permission="android.permission.BROADCAST_SMS">
+                <intent-filter android:priority="999">
+                  <action android:name="android.provider.Telephony.SMS_RECEIVED" />
+                </intent-filter>
+              </receiver>
+            </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > android-project/app/src/main/java/com/signature/paymentdesk/MainActivity.kt
+          package com.signature.paymentdesk
+
+          import android.Manifest
+          import android.os.Bundle
+          import android.widget.TextView
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.app.ActivityCompat
+
+          class MainActivity : AppCompatActivity() {
+            override fun onCreate(savedInstanceState: Bundle?) {
+              super.onCreate(savedInstanceState)
+              ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECEIVE_SMS, Manifest.permission.READ_SMS), 101)
+              val tv = TextView(this).apply {
+                text = "Signature Payment Desk Listener Active\nConnected to Cloudflare Worker"
+                textSize = 18f
+                setPadding(40, 120, 40, 40)
+              }
+              setContentView(tv)
+            }
+          }
+          EOF
+
+          cat << 'EOF' > android-project/app/src/main/java/com/signature/paymentdesk/BankSmsReceiver.kt
+          package com.signature.paymentdesk
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.provider.Telephony
+          import okhttp3.*
+          import okhttp3.MediaType.Companion.toMediaType
+          import okhttp3.RequestBody.Companion.toRequestBody
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.IOException
+          import java.security.MessageDigest
+
+          class BankSmsReceiver : BroadcastReceiver() {
+            private val workerUrl = "https://signature-api.vikramjat1880.workers.dev/rest/v1/bank_passbook"
+            private val anonKey = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImtjdXd1d3lmbmFqanhjdHpxa3BmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTcwNjcyNTAsImV4cCI6MjExMjY0MzI1MH0.nc8wfNbnk61mu6aJiuqM0pzwr7fUrZocRJxdAWYF8MI"
+            private val client = OkHttpClient()
+
+            override fun onReceive(context: Context, intent: Intent) {
+              if (Telephony.Sms.Intents.SMS_RECEIVED_ACTION != intent.action) return
+              val messages = Telephony.Sms.Intents.getMessagesFromIntent(intent) ?: return
+              val fullBody = messages.joinToString(" ") { it.messageBody ?: "" }
+              if (fullBody.isBlank()) return
+              sendTransactionToCloud(fullBody, "SMS")
+            }
+
+            private fun sendTransactionToCloud(rawText: String, sourceTag: String) {
+              val amountMatch = Regex("""(?:Rs\.?|INR|₹)\s*([0-9,]+(?:\.[0-9]{1,2})?)""", RegexOption.IGNORE_CASE).find(rawText)
+              val amount = amountMatch?.groupValues?.get(1)?.replace(",", "")?.toDoubleOrNull() ?: return
+              val utr = Regex("""\b\d{12}\b""").find(rawText)?.value
+              val last4 = Regex("""(?:a/c|acct|account|card|xx)\s*\*?(\d{4})\b""", RegexOption.IGNORE_CASE).find(rawText)?.groupValues?.get(1)
+              val isDebit = Regex("""\b(debited|debit|withdrawn|spent|paid|dr)\b""", RegexOption.IGNORE_CASE).containsMatchIn(rawText)
+              val txType = if (isDebit) "DEBIT" else "CREDIT"
+              val dedupHash = sha256("$txType|$amount|${utr ?: ""}|${last4 ?: ""}|${rawText.take(40)}")
+
+              val payload = JSONObject().apply {
+                put("dedup_hash", dedupHash)
+                put("utr", utr ?: JSONObject.NULL)
+                put("amount", amount)
+                put("tx_type", txType)
+                put("account_last4", last4 ?: JSONObject.NULL)
+                put("raw_text", rawText)
+                put("sources_detected", JSONArray().put(sourceTag))
+                put("match_status", "UNMATCHED")
+              }
+
+              val body = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+              val req = Request.Builder()
+                .url(workerUrl)
+                .addHeader("apikey", anonKey)
+                .addHeader("Authorization", "Bearer $anonKey")
+                .addHeader("Prefer", "resolution=merge-duplicates")
+                .post(body)
+                .build()
+
+              client.newCall(req).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {}
+                override fun onResponse(call: Call, response: Response) { response.close() }
+              })
+            }
+
+            private fun sha256(input: String): String {
+              val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray())
+              return bytes.joinToString("") { "%02x".format(it) }
+            }
+          }
+          EOF
+
+          cd android-project
+          gradle wrapper --gradle-version 8.5 --distribution-type all || true
+          ./gradlew assembleDebug
+          ls -la app/build/outputs/apk/debug/
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: signature-payment-desk-apk
+          path: android-project/app/build/outputs/apk/debug/app-debug.apk
