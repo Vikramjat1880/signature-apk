@@ -24,6 +24,20 @@ jobs:
           mkdir -p android-project/app/src/main/java/com/signature/paymentdesk
 
           cat << 'EOF' > android-project/settings.gradle
+          pluginManagement {
+            repositories {
+              google()
+              mavenCentral()
+              gradlePluginPortal()
+            }
+          }
+          dependencyResolutionManagement {
+            repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+            repositories {
+              google()
+              mavenCentral()
+            }
+          }
           rootProject.name = "SignaturePaymentDesk"
           include ':app'
           EOF
@@ -181,8 +195,11 @@ jobs:
           EOF
 
           cd android-project
-          gradle wrapper --gradle-version 8.5 --distribution-type all || true
-          ./gradlew assembleDebug
+          if [ -x "./gradlew" ]; then
+            ./gradlew assembleDebug
+          else
+            gradle assembleDebug
+          fi
           ls -la app/build/outputs/apk/debug/
 
       - name: Upload APK
