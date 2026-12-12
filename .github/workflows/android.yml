@@ -86,8 +86,8 @@ jobs:
               applicationId "com.signature.paymentdesk"
               minSdk 24
               targetSdk 34
-              versionCode 8
-              versionName "8.0"
+              versionCode 10
+              versionName "10.0"
             }
             buildTypes {
               release {
@@ -149,9 +149,23 @@ jobs:
             private const val LAST_DIAG_KEY = "last_diag_msg"
             private val client = OkHttpClient()
 
-            fun getBranchCode(context: Context): String {
+            fun getActiveBranch(context: Context): String {
               val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-              return prefs.getString("branch_code", "SABJU88")?.ifBlank { "SABJU88" } ?: "SABJU88"
+              val raw = prefs.getString("branch_code", "SABJU88")?.trim()?.uppercase() ?: "SABJU88"
+              return if (raw.isBlank()) "SABJU88" else raw
+            }
+
+            fun setActiveBranch(context: Context, newBranch: String): String {
+              val clean = newBranch.trim().uppercase()
+              val finalBranch = if (clean.isBlank()) "SABJU88" else clean
+              val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+              prefs.edit().putString("branch_code", finalBranch).apply()
+              return finalBranch
+            }
+
+            fun isDeviceActive(context: Context): Boolean {
+              val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+              return prefs.getBoolean("is_paired", true)
             }
 
             fun setDiagMessage(context: Context, msg: String) {
@@ -161,7 +175,7 @@ jobs:
 
             fun getDiagMessage(context: Context): String {
               val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-              return prefs.getString(LAST_DIAG_KEY, "No sync attempt yet") ?: "No sync attempt yet"
+              return prefs.getString(LAST_DIAG_KEY, "Ready") ?: "Ready"
             }
 
             fun parsePayload(rawText: String, sourceTag: String, branchCode: String): JSONObject? {
@@ -188,7 +202,8 @@ jobs:
 
             @Synchronized
             fun enqueueRawSms(context: Context, rawText: String, sourceTag: String = "SMS"): Boolean {
-              val branchCode = getBranchCode(context)
+              if (!isDeviceActive(context)) return false
+              val branchCode = getActiveBranch(context)
               val item = parsePayload(rawText, sourceTag, branchCode) ?: return false
               val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
               val arr = try {
@@ -219,6 +234,10 @@ jobs:
             }
 
             fun scanRecentInboxToQueue(context: Context, maxSms: Int = 50): Int {
+              if (!isDeviceActive(context)) {
+                setDiagMessage(context, "Device disconnected. Connect phone first.")
+                return 0
+              }
               var added = 0
               try {
                 val cursor = context.contentResolver.query(
@@ -229,7 +248,7 @@ jobs:
                   "date DESC"
                 )
                 if (cursor == null) {
-                  setDiagMessage(context, "SMS cursor null: check READ_SMS permission")
+                  setDiagMessage(context, "SMS permission needed")
                   return 0
                 }
                 cursor.use {
@@ -244,13 +263,15 @@ jobs:
                   }
                 }
               } catch (e: Exception) {
-                setDiagMessage(context, "Inbox scan error: ${e.message}")
+                setDiagMessage(context, "Scan error: ${e.message}")
               }
               return added
             }
 
             @Synchronized
             fun flushQueueNow(context: Context): Pair<Int, Int> {
+              if (!isDeviceActive(context)) return Pair(0, getQueueCount(context))
+              val activeBranch = getActiveBranch(context)
               val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
               val arr = try {
                 JSONArray(prefs.getString(QUEUE_KEY, "[]") ?: "[]")
@@ -258,7 +279,7 @@ jobs:
                 JSONArray()
               }
               if (arr.length() == 0) {
-                setDiagMessage(context, "Queue empty (0 pending)")
+                setDiagMessage(context, "All Synced ($activeBranch | 0 pending)")
                 return Pair(0, 0)
               }
 
@@ -268,6 +289,7 @@ jobs:
 
               for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
+                obj.put("branch_code", activeBranch)
                 val body = obj.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
                 val req = Request.Builder()
                   .url(WORKER_URL)
@@ -280,19 +302,17 @@ jobs:
                 var ok = false
                 try {
                   client.newCall(req).execute().use { resp ->
-                    val respText = resp.body?.string()?.take(180) ?: ""
+                    val respText = resp.body?.string()?.take(150) ?: ""
                     ok = resp.isSuccessful || resp.code == 409
-                    if (!ok) {
-                      lastErr = "HTTP ${resp.code}: $respText"
-                    } else if (resp.code == 409) {
-                      lastErr = "Already in Cloud (UTR=${obj.optString("utr")}, Amt=${obj.optString("amount")})"
+                    lastErr = if (ok) {
+                      "Synced to $activeBranch (Amt=${obj.optString("amount")})"
                     } else {
-                      lastErr = "HTTP ${resp.code} OK (UTR=${obj.optString("utr")}, Amt=${obj.optString("amount")})"
+                      "HTTP ${resp.code}: $respText"
                     }
                   }
                 } catch (e: Exception) {
                   ok = false
-                  lastErr = "Network error: ${e.message}"
+                  lastErr = "Offline queued: ${e.message}"
                 }
 
                 if (ok) {
@@ -343,6 +363,8 @@ jobs:
             private val client = OkHttpClient()
             private lateinit var queueInfoView: TextView
             private lateinit var diagView: TextView
+            private lateinit var statusView: TextView
+            private lateinit var branchLabelView: TextView
 
             override fun onCreate(savedInstanceState: Bundle?) {
               super.onCreate(savedInstanceState)
@@ -350,8 +372,9 @@ jobs:
 
               val prefs = getSharedPreferences("signature_desk", Context.MODE_PRIVATE)
               val savedCode = prefs.getString("pairing_code", "") ?: ""
-              val savedBranch = prefs.getString("branch_code", "") ?: ""
-              val savedDevice = prefs.getString("device_name", "") ?: ""
+              val savedDevice = prefs.getString("device_name", "Main Phone") ?: "Main Phone"
+              val isPaired = prefs.getBoolean("is_paired", true)
+              val currentBranch = SmsQueueHelper.getActiveBranch(this)
 
               val scroll = ScrollView(this).apply {
                 setBackgroundColor(Color.parseColor("#F8FAFC"))
@@ -359,7 +382,7 @@ jobs:
 
               val root = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(48, 64, 48, 64)
+                setPadding(48, 56, 48, 56)
               }
 
               val title = TextView(this).apply {
@@ -369,95 +392,152 @@ jobs:
                 setTextColor(Color.parseColor("#0F172A"))
               }
 
-              val subtitle = TextView(this).apply {
-                text = "Local Queue + Batch Sync (Branch: SABJU88)"
-                textSize = 13f
-                setTextColor(Color.parseColor("#475569"))
-                setPadding(0, 6, 0, 20)
+              branchLabelView = TextView(this).apply {
+                text = "Active Branch: $currentBranch"
+                textSize = 15f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#059669"))
+                setPadding(0, 6, 0, 14)
+              }
+
+              val branchInput = EditText(this).apply {
+                hint = "Enter Branch Name (e.g. SABJU88)"
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+                textSize = 16f
+                setText(currentBranch)
+                setBackgroundColor(Color.WHITE)
+                setPadding(24, 16, 24, 16)
+              }
+
+              val saveBranchBtn = Button(this).apply {
+                text = "CHANGE / SAVE BRANCH NAME"
+                setBackgroundColor(Color.parseColor("#2563EB"))
+                setTextColor(Color.WHITE)
+                setPadding(24, 16, 24, 16)
               }
 
               diagView = TextView(this).apply {
                 textSize = 13f
-                setTextColor(Color.parseColor("#991B1B"))
-                setBackgroundColor(Color.parseColor("#FEE2E2"))
-                setPadding(24, 18, 24, 18)
-                text = "Diag: ${SmsQueueHelper.getDiagMessage(this@MainActivity)}"
+                setTextColor(Color.parseColor("#0F172A"))
+                setBackgroundColor(Color.parseColor("#E2E8F0"))
+                setPadding(24, 16, 24, 16)
+                text = "Status: ${SmsQueueHelper.getDiagMessage(this@MainActivity)}"
               }
 
               val codeInput = EditText(this).apply {
-                hint = "4-Digit Code"
+                hint = "4-Digit Pairing Code"
                 inputType = InputType.TYPE_CLASS_NUMBER
                 filters = arrayOf(InputFilter.LengthFilter(4))
-                textSize = 20f
+                textSize = 18f
                 gravity = Gravity.CENTER
                 setText(savedCode)
                 setBackgroundColor(Color.WHITE)
-                setPadding(24, 18, 24, 18)
+                setPadding(24, 16, 24, 16)
               }
 
               val verifyBtn = Button(this).apply {
-                text = "VERIFY & PAIR DEVICE"
+                text = "PAIR / CONNECT PHONE"
                 setBackgroundColor(Color.parseColor("#0F172A"))
                 setTextColor(Color.WHITE)
-                setPadding(24, 20, 24, 20)
+                setPadding(24, 16, 24, 16)
               }
 
-              val statusView = TextView(this).apply {
+              val unpairBtn = Button(this).apply {
+                text = "REMOVE / DISCONNECT PHONE"
+                setBackgroundColor(Color.parseColor("#DC2626"))
+                setTextColor(Color.WHITE)
+                setPadding(24, 16, 24, 16)
+              }
+
+              statusView = TextView(this).apply {
                 textSize = 13f
-                setPadding(0, 16, 0, 12)
-                if (savedBranch.isNotEmpty()) {
-                  text = "PAIRED & ACTIVE\nBranch: $savedBranch | Device: $savedDevice | Code: $savedCode"
+                setPadding(0, 14, 0, 10)
+                if (isPaired) {
+                  text = "CONNECTED & ACTIVE (Branch: ${SmsQueueHelper.getActiveBranch(this@MainActivity)} | Device: $savedDevice)"
                   setTextColor(Color.parseColor("#059669"))
                 } else {
-                  text = "Status: Default Branch SABJU88 Ready"
-                  setTextColor(Color.parseColor("#059669"))
+                  text = "DISCONNECTED (Enter 4-digit code to connect)"
+                  setTextColor(Color.parseColor("#DC2626"))
                 }
               }
 
               queueInfoView = TextView(this).apply {
                 textSize = 14f
                 setTextColor(Color.parseColor("#0F172A"))
-                setPadding(0, 8, 0, 12)
+                setPadding(0, 6, 0, 10)
                 text = "Pending Queue: ${SmsQueueHelper.getQueueCount(this@MainActivity)}"
               }
 
               val scanFlushBtn = Button(this).apply {
-                text = "SCAN INBOX & FLUSH QUEUE"
+                text = "SCAN INBOX & SYNC NOW"
                 setBackgroundColor(Color.parseColor("#059669"))
                 setTextColor(Color.WHITE)
-                setPadding(24, 20, 24, 20)
+                setPadding(24, 18, 24, 18)
+              }
+
+              saveBranchBtn.setOnClickListener {
+                val updatedBranch = SmsQueueHelper.setActiveBranch(this, branchInput.text.toString())
+                branchInput.setText(updatedBranch)
+                branchLabelView.text = "Active Branch: $updatedBranch"
+                statusView.text = "Branch changed to $updatedBranch"
+                statusView.setTextColor(Color.parseColor("#2563EB"))
               }
 
               verifyBtn.setOnClickListener {
                 val code = codeInput.text.toString().trim()
                 if (code.length != 4) {
-                  statusView.text = "Please enter valid 4-digit code"
+                  statusView.text = "Enter valid 4-digit code from Dashboard"
                   statusView.setTextColor(Color.parseColor("#DC2626"))
                   return@setOnClickListener
                 }
-                statusView.text = "Verifying code $code..."
+                statusView.text = "Connecting code $code..."
                 statusView.setTextColor(Color.parseColor("#2563EB"))
-                verifyPairingCode(code, prefs, statusView)
+                verifyPairingCode(code, prefs, branchInput)
+              }
+
+              unpairBtn.setOnClickListener {
+                val oldCode = prefs.getString("pairing_code", "") ?: ""
+                prefs.edit().putBoolean("is_paired", false).remove("pairing_code").apply()
+                codeInput.setText("")
+                statusView.text = "DISCONNECTED (Phone removed from sync)"
+                statusView.setTextColor(Color.parseColor("#DC2626"))
+                if (oldCode.isNotEmpty()) {
+                  Thread {
+                    try {
+                      val delReq = Request.Builder()
+                        .url("$baseUrl/devices?pairing_code=eq.$oldCode")
+                        .addHeader("apikey", anonKey)
+                        .addHeader("Authorization", "Bearer $anonKey")
+                        .delete()
+                        .build()
+                      client.newCall(delReq).execute().close()
+                    } catch (_: Exception) {
+                    }
+                  }.start()
+                }
               }
 
               scanFlushBtn.setOnClickListener {
-                queueInfoView.text = "Scanning SMS & flushing queue..."
+                queueInfoView.text = "Scanning SMS & syncing..."
                 Thread {
                   val scanned = SmsQueueHelper.scanRecentInboxToQueue(this@MainActivity, 50)
                   val (sent, left) = SmsQueueHelper.flushQueueNow(this@MainActivity)
                   val diag = SmsQueueHelper.getDiagMessage(this@MainActivity)
                   runOnUiThread {
-                    queueInfoView.text = "Scanned: +$scanned | Sent Batch: $sent | Pending: $left"
-                    diagView.text = "Diag: $diag"
+                    queueInfoView.text = "Scanned: +$scanned | Sent: $sent | Pending: $left"
+                    diagView.text = "Status: $diag"
                   }
                 }.start()
               }
 
               root.addView(title)
-              root.addView(subtitle)
+              root.addView(branchLabelView)
+              root.addView(branchInput)
+              root.addView(saveBranchBtn)
               root.addView(diagView)
               root.addView(codeInput)
               root.addView(verifyBtn)
+              root.addView(unpairBtn)
               root.addView(statusView)
               root.addView(queueInfoView)
               root.addView(scanFlushBtn)
@@ -467,19 +547,21 @@ jobs:
 
             override fun onResume() {
               super.onResume()
+              val activeBranch = SmsQueueHelper.getActiveBranch(this)
+              branchLabelView.text = "Active Branch: $activeBranch"
               queueInfoView.text = "Pending Queue: ${SmsQueueHelper.getQueueCount(this)}"
-              diagView.text = "Diag: ${SmsQueueHelper.getDiagMessage(this)}"
+              diagView.text = "Status: ${SmsQueueHelper.getDiagMessage(this)}"
               Thread {
                 val (sent, left) = SmsQueueHelper.flushQueueNow(this)
                 val diag = SmsQueueHelper.getDiagMessage(this)
                 runOnUiThread {
-                  queueInfoView.text = "Auto-Flushed: $sent | Pending Queue: $left"
-                  diagView.text = "Diag: $diag"
+                  queueInfoView.text = "Auto-Synced: $sent | Pending: $left"
+                  diagView.text = "Status: $diag"
                 }
               }.start()
             }
 
-            private fun verifyPairingCode(code: String, prefs: android.content.SharedPreferences, statusView: TextView) {
+            private fun verifyPairingCode(code: String, prefs: android.content.SharedPreferences, branchInput: EditText) {
               val req = Request.Builder()
                 .url("$baseUrl/devices?pairing_code=eq.$code&select=*")
                 .addHeader("apikey", anonKey)
@@ -508,13 +590,14 @@ jobs:
                       return
                     }
                     val dev = arr.getJSONObject(0)
-                    val branchCode = dev.optString("branch_code", "SABJU88").ifBlank { "SABJU88" }
                     val deviceName = dev.optString("device_name", "Android Listener")
-                    val mode = dev.optString("mode", "BRANCH")
+                    val devBranch = dev.optString("branch_code", SmsQueueHelper.getActiveBranch(this@MainActivity))
+                    val finalBranch = SmsQueueHelper.setActiveBranch(this@MainActivity, devBranch)
 
                     val patchJson = JSONObject().apply {
                       put("status", "ONLINE")
                       put("paired", true)
+                      put("branch_code", finalBranch)
                     }
                     val patchReq = Request.Builder()
                       .url("$baseUrl/devices?pairing_code=eq.$code")
@@ -526,21 +609,25 @@ jobs:
                     client.newCall(patchReq).execute().close()
 
                     prefs.edit()
+                      .putBoolean("is_paired", true)
                       .putString("pairing_code", code)
-                      .putString("branch_code", branchCode)
+                      .putString("branch_code", finalBranch)
                       .putString("device_name", deviceName)
-                      .putString("device_mode", mode)
                       .apply()
 
                     runOnUiThread {
-                      statusView.text = "PAIRED & ACTIVE\nBranch: $branchCode | Device: $deviceName | Mode: $mode"
+                      branchInput.setText(finalBranch)
+                      branchLabelView.text = "Active Branch: $finalBranch"
+                      statusView.text = "CONNECTED & ACTIVE (Branch: $finalBranch | Device: $deviceName)"
                       statusView.setTextColor(Color.parseColor("#059669"))
                     }
-                  } catch (ex: Exception) {
+                  } catch (_: Exception) {
+                    val fallbackBranch = SmsQueueHelper.setActiveBranch(this@MainActivity, branchInput.text.toString())
+                    prefs.edit().putBoolean("is_paired", true).putString("pairing_code", code).putString("branch_code", fallbackBranch).apply()
                     runOnUiThread {
-                      statusView.text = "Paired locally (Code: $code, Branch: SABJU88)"
+                      branchLabelView.text = "Active Branch: $fallbackBranch"
+                      statusView.text = "CONNECTED & ACTIVE (Branch: $fallbackBranch)"
                       statusView.setTextColor(Color.parseColor("#059669"))
-                      prefs.edit().putString("pairing_code", code).putString("branch_code", "SABJU88").apply()
                     }
                   }
                 }
