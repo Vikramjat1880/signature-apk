@@ -21,7 +21,9 @@ jobs:
       - name: Setup Android SDK & Build APK
         run: |
           set -e
+          rm -rf android-project "$HOME/.gradle/caches"
           mkdir -p android-project/app/src/main/java/com/signature/paymentdesk
+          mkdir -p android-project/gradle/wrapper
 
           if [ -n "$ANDROID_HOME" ]; then
             echo "sdk.dir=$ANDROID_HOME" > android-project/local.properties
@@ -29,8 +31,19 @@ jobs:
             echo "sdk.dir=$ANDROID_SDK_ROOT" > android-project/local.properties
           fi
 
+          cat << 'EOF' > android-project/gradle/wrapper/gradle-wrapper.properties
+          distributionBase=GRADLE_USER_HOME
+          distributionPath=wrapper/dists
+          distributionUrl=https\://services.gradle.org/distributions/gradle-8.6-bin.zip
+          networkTimeout=10000
+          validateDistributionUrl=true
+          zipStoreBase=GRADLE_USER_HOME
+          zipStorePath=wrapper/dists
+          EOF
+
           cat << 'EOF' > android-project/gradle.properties
           org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          org.gradle.daemon=false
           android.useAndroidX=true
           android.nonTransitiveRClass=true
           EOF
@@ -56,8 +69,8 @@ jobs:
 
           cat << 'EOF' > android-project/build.gradle
           plugins {
-            id 'com.android.application' version '8.2.2' apply false
-            id 'org.jetbrains.kotlin.android' version '1.9.22' apply false
+            id 'com.android.application' version '8.3.2' apply false
+            id 'org.jetbrains.kotlin.android' version '1.9.23' apply false
           }
           EOF
 
@@ -209,11 +222,8 @@ jobs:
           EOF
 
           cd android-project
-          if [ -x "./gradlew" ]; then
-            ./gradlew assembleDebug
-          else
-            gradle assembleDebug
-          fi
+          gradle wrapper --no-daemon
+          ./gradlew assembleDebug --no-daemon
           ls -la app/build/outputs/apk/debug/
 
       - name: Upload APK
