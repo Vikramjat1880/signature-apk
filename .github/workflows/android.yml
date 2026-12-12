@@ -86,8 +86,8 @@ jobs:
               applicationId "com.signature.paymentdesk"
               minSdk 24
               targetSdk 34
-              versionCode 5
-              versionName "5.0"
+              versionCode 7
+              versionName "7.0"
             }
             buildTypes {
               release {
@@ -146,11 +146,22 @@ jobs:
             private const val ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImtjdXd1d3lmbmFqanhjdHpxa3BmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTcwNjcyNTAsImV4cCI6MjExMjY0MzI1MH0.nc8wfNbnk61mu6aJiuqM0pzwr7fUrZocRJxdAWYF8MI"
             private const val PREFS_NAME = "signature_desk"
             private const val QUEUE_KEY = "pending_queue_json"
+            private const val LAST_DIAG_KEY = "last_diag_msg"
             private val client = OkHttpClient()
 
             fun getBranchCode(context: Context): String {
               val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
               return prefs.getString("branch_code", "SABJU88")?.ifBlank { "SABJU88" } ?: "SABJU88"
+            }
+
+            fun setDiagMessage(context: Context, msg: String) {
+              val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+              prefs.edit().putString(LAST_DIAG_KEY, msg).apply()
+            }
+
+            fun getDiagMessage(context: Context): String {
+              val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+              return prefs.getString(LAST_DIAG_KEY, "No sync attempt yet") ?: "No sync attempt yet"
             }
 
             fun parsePayload(rawText: String, sourceTag: String, branchCode: String): JSONObject? {
@@ -207,7 +218,7 @@ jobs:
               }
             }
 
-            fun scanRecentInboxToQueue(context: Context, maxSms: Int = 30): Int {
+            fun scanRecentInboxToQueue(context: Context, maxSms: Int = 50): Int {
               var added = 0
               try {
                 val cursor = context.contentResolver.query(
@@ -217,7 +228,11 @@ jobs:
                   null,
                   "date DESC"
                 )
-                cursor?.use {
+                if (cursor == null) {
+                  setDiagMessage(context, "SMS cursor null: check READ_SMS permission")
+                  return 0
+                }
+                cursor.use {
                   var count = 0
                   val bodyIdx = it.getColumnIndex("body")
                   while (it.moveToNext() && count < maxSms) {
@@ -228,7 +243,8 @@ jobs:
                     }
                   }
                 }
-              } catch (_: Exception) {
+              } catch (e: Exception) {
+                setDiagMessage(context, "Inbox scan error: ${e.message}")
               }
               return added
             }
@@ -241,10 +257,14 @@ jobs:
               } catch (_: Exception) {
                 JSONArray()
               }
-              if (arr.length() == 0) return Pair(0, 0)
+              if (arr.length() == 0) {
+                setDiagMessage(context, "Queue empty (0 pending)")
+                return Pair(0, 0)
+              }
 
               val remaining = JSONArray()
               var sentCount = 0
+              var lastErr = ""
 
               for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
@@ -260,10 +280,17 @@ jobs:
                 var ok = false
                 try {
                   client.newCall(req).execute().use { resp ->
+                    val respText = resp.body?.string()?.take(180) ?: ""
                     ok = resp.isSuccessful
+                    if (!ok) {
+                      lastErr = "HTTP ${resp.code}: $respText"
+                    } else {
+                      lastErr = "HTTP ${resp.code} OK (UTR=${obj.optString("utr")}, Amt=${obj.optString("amount")})"
+                    }
                   }
-                } catch (_: Exception) {
+                } catch (e: Exception) {
                   ok = false
+                  lastErr = "Network error: ${e.message}"
                 }
 
                 if (ok) {
@@ -274,6 +301,9 @@ jobs:
               }
 
               prefs.edit().putString(QUEUE_KEY, remaining.toString()).apply()
+              if (lastErr.isNotEmpty()) {
+                setDiagMessage(context, lastErr)
+              }
               return Pair(sentCount, remaining.length())
             }
 
@@ -310,6 +340,7 @@ jobs:
             private val anonKey = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImtjdXd1d3lmbmFqanhjdHpxa3BmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTcwNjcyNTAsImV4cCI6MjExMjY0MzI1MH0.nc8wfNbnk61mu6aJiuqM0pzwr7fUrZocRJxdAWYF8MI"
             private val client = OkHttpClient()
             private lateinit var queueInfoView: TextView
+            private lateinit var diagView: TextView
 
             override fun onCreate(savedInstanceState: Bundle?) {
               super.onCreate(savedInstanceState)
@@ -320,40 +351,58 @@ jobs:
               val savedBranch = prefs.getString("branch_code", "") ?: ""
               val savedDevice = prefs.getString("device_name", "") ?: ""
 
+              val scroll = ScrollView(this).apply {
+                setBackgroundColor(Color.parseColor("#F8FAFC"))
+              }
+
               val root = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setBackgroundColor(Color.parseColor("#F8FAFC"))
-                setPadding(56, 90, 56, 56)
+                setPadding(48, 64, 48, 64)
               }
 
               val title = TextView(this).apply {
                 text = "Signature Payment Desk"
-                textSize = 22f
+                textSize = 21f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.parseColor("#0F172A"))
               }
 
               val subtitle = TextView(this).apply {
                 text = "Local Queue + Batch Sync (Branch: SABJU88)"
-                textSize = 14f
+                textSize = 13f
                 setTextColor(Color.parseColor("#475569"))
-                setPadding(0, 8, 0, 28)
+                setPadding(0, 6, 0, 20)
+              }
+
+              diagView = TextView(this).apply {
+                textSize = 13f
+                setTextColor(Color.parseColor("#991B1B"))
+                setBackgroundColor(Color.parseColor("#FEE2E2"))
+                setPadding(24, 18, 24, 18)
+                text = "Diag: ${SmsQueueHelper.getDiagMessage(this@MainActivity)}"
               }
 
               val codeInput = EditText(this).apply {
-                hint = "4-Digit Code (e.g. 3006)"
+                hint = "4-Digit Code"
                 inputType = InputType.TYPE_CLASS_NUMBER
                 filters = arrayOf(InputFilter.LengthFilter(4))
-                textSize = 22f
+                textSize = 20f
                 gravity = Gravity.CENTER
                 setText(savedCode)
                 setBackgroundColor(Color.WHITE)
-                setPadding(32, 24, 32, 24)
+                setPadding(24, 18, 24, 18)
+              }
+
+              val verifyBtn = Button(this).apply {
+                text = "VERIFY & PAIR DEVICE"
+                setBackgroundColor(Color.parseColor("#0F172A"))
+                setTextColor(Color.WHITE)
+                setPadding(24, 20, 24, 20)
               }
 
               val statusView = TextView(this).apply {
-                textSize = 14f
-                setPadding(0, 24, 0, 20)
+                textSize = 13f
+                setPadding(0, 16, 0, 12)
                 if (savedBranch.isNotEmpty()) {
                   text = "PAIRED & ACTIVE\nBranch: $savedBranch | Device: $savedDevice | Code: $savedCode"
                   setTextColor(Color.parseColor("#059669"))
@@ -363,25 +412,18 @@ jobs:
                 }
               }
 
-              val verifyBtn = Button(this).apply {
-                text = "Verify & Pair Device"
-                setBackgroundColor(Color.parseColor("#0F172A"))
-                setTextColor(Color.WHITE)
-                setPadding(32, 24, 32, 24)
-              }
-
               queueInfoView = TextView(this).apply {
                 textSize = 14f
-                setTextColor(Color.parseColor("#334155"))
-                setPadding(0, 28, 0, 16)
+                setTextColor(Color.parseColor("#0F172A"))
+                setPadding(0, 8, 0, 12)
                 text = "Pending Queue: ${SmsQueueHelper.getQueueCount(this@MainActivity)}"
               }
 
               val scanFlushBtn = Button(this).apply {
-                text = "Scan Inbox & Flush Queue"
+                text = "SCAN INBOX & FLUSH QUEUE"
                 setBackgroundColor(Color.parseColor("#059669"))
                 setTextColor(Color.WHITE)
-                setPadding(32, 24, 32, 24)
+                setPadding(24, 20, 24, 20)
               }
 
               verifyBtn.setOnClickListener {
@@ -399,33 +441,38 @@ jobs:
               scanFlushBtn.setOnClickListener {
                 queueInfoView.text = "Scanning SMS & flushing queue..."
                 Thread {
-                  val scanned = SmsQueueHelper.scanRecentInboxToQueue(this@MainActivity, 30)
+                  val scanned = SmsQueueHelper.scanRecentInboxToQueue(this@MainActivity, 50)
                   val (sent, left) = SmsQueueHelper.flushQueueNow(this@MainActivity)
+                  val diag = SmsQueueHelper.getDiagMessage(this@MainActivity)
                   runOnUiThread {
                     queueInfoView.text = "Scanned: +$scanned | Sent Batch: $sent | Pending: $left"
+                    diagView.text = "Diag: $diag"
                   }
                 }.start()
               }
 
               root.addView(title)
               root.addView(subtitle)
+              root.addView(diagView)
               root.addView(codeInput)
               root.addView(verifyBtn)
               root.addView(statusView)
               root.addView(queueInfoView)
               root.addView(scanFlushBtn)
-              setContentView(root)
+              scroll.addView(root)
+              setContentView(scroll)
             }
 
             override fun onResume() {
               super.onResume()
               queueInfoView.text = "Pending Queue: ${SmsQueueHelper.getQueueCount(this)}"
+              diagView.text = "Diag: ${SmsQueueHelper.getDiagMessage(this)}"
               Thread {
                 val (sent, left) = SmsQueueHelper.flushQueueNow(this)
-                if (sent > 0 || left == 0) {
-                  runOnUiThread {
-                    queueInfoView.text = "Auto-Flushed: $sent | Pending Queue: $left"
-                  }
+                val diag = SmsQueueHelper.getDiagMessage(this)
+                runOnUiThread {
+                  queueInfoView.text = "Auto-Flushed: $sent | Pending Queue: $left"
+                  diagView.text = "Diag: $diag"
                 }
               }.start()
             }
